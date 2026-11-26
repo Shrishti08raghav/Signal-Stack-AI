@@ -374,15 +374,32 @@ elif page == "Source Management":
 
         from modules.source_discovery import (
             discover_sources,
-            verify_source
+            verify_source,
+            normalize_url,
         )
+
+        def _get_existing_url_map(company_id):
+            rows = db.query(Source).filter_by(company_id=company_id).all()
+            return {normalize_url(r.url): r for r in rows}
+
+        def _format_dt(dt):
+            return dt.strftime("%Y-%m-%d %H:%M UTC") if dt else "Never checked"
+
+        def _verification_label(src):
+            if src.status == "approved":
+                return "Verified" if src.last_checked else "Approved (Unchecked)"
+            if src.status == "unhealthy":
+                return "Not Verified (Unhealthy)"
+            if src.status == "rejected":
+                return "Rejected"
+            return "Verified (Pending)" if src.last_checked else "Not Checked"
 
         # DISCOVER SOURCES
         st.subheader("1. Discover Sources")
 
         if st.button("🔍 Discover Sources"):
 
-            with st.spinner("Discovering sources..."):
+            with st.spinner("Discovering and verifying HTTP availability for public sources..."):
 
                 sources = discover_sources(
                     selected_company.name,
@@ -392,69 +409,149 @@ elif page == "Source Management":
 
                 st.session_state["discovered_sources"] = sources
                 st.session_state["source_company_id"] = selected_company.id
+                st.session_state["rejected_source_urls"] = set()
 
         if (
             "discovered_sources" in st.session_state
             and st.session_state.get("source_company_id") == selected_company.id
         ):
 
-            for i, source in enumerate(
-                st.session_state["discovered_sources"]
-            ):
+            discovered_list = st.session_state["discovered_sources"]
+            rejected_urls = st.session_state.get("rejected_source_urls", set())
+            existing_map = _get_existing_url_map(selected_company.id)
+
+            visible_sources = [
+                s for s in discovered_list
+                if normalize_url(s["url"]) not in rejected_urls
+            ]
+
+            st.info(
+                f"Discovered **{len(discovered_list)}** HTTP-verified public sources "
+                f"({len(visible_sources)} shown)."
+            )
+
+            categories = ["All"] + sorted({s["category"] for s in visible_sources})
+            selected_cat = st.selectbox(
+                "Filter discovered sources by category",
+                categories,
+                key="discover_cat_filter"
+            )
+
+            if st.button("✅ Approve All Verified New Sources", key="approve_all_discovered"):
+                added_count = 0
+                skipped_count = 0
+                existing_map = _get_existing_url_map(selected_company.id)
+
+                for src in visible_sources:
+                    norm_u = normalize_url(src["url"])
+                    norm_final = normalize_url(src.get("final_url", ""))
+                    if norm_u in existing_map or (norm_final and norm_final in existing_map):
+                        skipped_count += 1
+                        continue
+                    if src.get("verification_status") != "Verified":
+                        skipped_count += 1
+                        continue
+
+                    new_source = Source(
+                        company_id=selected_company.id,
+                        name=src["name"],
+                        url=norm_u,
+                        category=src["category"],
+                        reason=src["reason"],
+                        status="approved",
+                        last_checked=src.get("last_checked") or datetime.utcnow(),
+                    )
+                    db.add(new_source)
+                    existing_map[norm_u] = new_source
+                    added_count += 1
+
+                db.commit()
+                st.success(
+                    f"Approved and saved {added_count} new verified sources "
+                    f"({skipped_count} duplicates/skipped)."
+                )
+                st.rerun()
+
+            for i, source in enumerate(discovered_list):
+                norm_u = normalize_url(source["url"])
+                if norm_u in rejected_urls:
+                    continue
+                if selected_cat != "All" and source["category"] != selected_cat:
+                    continue
 
                 st.divider()
 
                 st.subheader(source["name"])
-                st.write("URL:", source["url"])
-                st.write("Category:", source["category"])
-                st.write("Reason:", source["reason"])
+                st.write("**URL:**", source["url"])
+                st.write("**Category:**", source["category"])
+                st.write("**Reason:**", source["reason"])
+                ver_status = source.get("verification_status", "Not Checked")
+                http_code = source.get("status_code")
+                ver_display = f"{ver_status} (HTTP {http_code})" if http_code else ver_status
+                st.write("**Verification Status:**", ver_display)
+                st.write("**Last Checked:**", _format_dt(source.get("last_checked")))
 
-                if st.button("Verify Source", key=f"verify_{i}"):
+                norm_final = normalize_url(source.get("final_url", ""))
+                already_saved = norm_u in existing_map or (norm_final and norm_final in existing_map)
+                if already_saved:
+                    st.caption("Already saved in database.")
 
-                    with st.spinner("Checking URL..."):
-                        result = verify_source(source["url"])
-
-                    st.write("Verification:", result["status"])
-
-                    if result["status"] == "Verified":
-                        st.success("Website is reachable.")
-                    else:
-                        st.warning("Website could not be verified.")
-
-                col1, col2 = st.columns(2)
+                col1, col2, col3 = st.columns(3)
 
                 with col1:
 
-                    if st.button("Approve", key=f"approve_{i}"):
+                    if st.button("Verify Source", key=f"verify_{i}"):
 
-                        existing = db.query(Source).filter_by(
-                            company_id=selected_company.id,
-                            url=source["url"]
-                        ).first()
+                        with st.spinner("Checking URL..."):
+                            result = verify_source(source["url"])
 
-                        if existing:
-                            st.warning("Source already exists.")
+                        source["verification_status"] = result["status"]
+                        source["status_code"] = result.get("status_code")
+                        source["last_checked"] = result.get("last_checked")
+                        source["final_url"] = result.get("final_url", "")
 
+                        if result["status"] == "Verified":
+                            st.success(f"Website is reachable (HTTP {result.get('status_code')}).")
                         else:
-
-                            new_source = Source(
-                                company_id=selected_company.id,
-                                name=source["name"],
-                                url=source["url"],
-                                category=source["category"],
-                                reason=source["reason"],
-                                status="approved"
-                            )
-
-                            db.add(new_source)
-                            db.commit()
-
-                            st.success("Source approved and saved!")
+                            st.warning("Website could not be verified.")
 
                 with col2:
 
+                    if st.button("Approve", key=f"approve_{i}"):
+
+                        existing_map = _get_existing_url_map(selected_company.id)
+                        if norm_u in existing_map or (norm_final and norm_final in existing_map):
+                            st.warning("Duplicate URL: this source already exists.")
+
+                        else:
+                            check_res = verify_source(norm_u)
+                            if check_res["status"] != "Verified":
+                                st.error("Source failed live HTTP verification and was not approved.")
+                            else:
+                                new_source = Source(
+                                    company_id=selected_company.id,
+                                    name=source["name"],
+                                    url=norm_u,
+                                    category=source["category"],
+                                    reason=source["reason"],
+                                    status="approved",
+                                    last_checked=check_res.get("last_checked") or datetime.utcnow(),
+                                )
+
+                                db.add(new_source)
+                                db.commit()
+
+                                st.success("Source approved and saved!")
+                                st.rerun()
+
+                with col3:
+
                     if st.button("Reject", key=f"reject_{i}"):
+                        rejected = set(st.session_state.get("rejected_source_urls", set()))
+                        rejected.add(norm_u)
+                        st.session_state["rejected_source_urls"] = rejected
                         st.info("Source rejected. It was not saved.")
+                        st.rerun()
 
         # MANUAL SOURCE ADDITION
         st.divider()
@@ -468,54 +565,76 @@ elif page == "Source Management":
             source_category = st.selectbox(
                 "Category",
                 [
+                    "Official Website",
+                    "Blog",
+                    "News",
+                    "Announcements",
+                    "Social Media",
+                    "Industry Sources",
                     "Company Information",
                     "Business Updates",
-                    "News",
-                    "Social Media",
                     "Competitor Information",
                     "Other"
                 ]
             )
 
             source_reason = st.text_area("Reason for adding this source")
+            verify_on_add = st.checkbox("Verify HTTP availability on add", value=True)
 
             submitted = st.form_submit_button("Add Source")
 
             if submitted:
 
-                if not source_name.strip() or not source_url.strip():
+                clean_name = source_name.strip()
+                raw_url = source_url.strip()
+
+                if not clean_name or not raw_url:
                     st.error("Source name and URL are required.")
 
-                elif not source_url.startswith(("https://", "http://")):
+                elif not raw_url.startswith(("https://", "http://")):
                     st.error("Please enter a valid HTTP or HTTPS URL.")
 
                 else:
+                    norm_url = normalize_url(raw_url)
+                    existing_map = _get_existing_url_map(selected_company.id)
 
-                    existing = db.query(Source).filter_by(
-                        company_id=selected_company.id,
-                        url=source_url.strip()
-                    ).first()
-
-                    if existing:
-                        st.warning("This source already exists.")
+                    if norm_url in existing_map:
+                        st.warning("Duplicate URL: this source already exists.")
 
                     else:
+                        checked_at = None
+                        initial_status = "pending"
+
+                        if verify_on_add:
+                            with st.spinner("Verifying URL availability..."):
+                                check_res = verify_source(norm_url)
+                            checked_at = check_res.get("last_checked") or datetime.utcnow()
+                            final_norm = normalize_url(check_res.get("final_url", ""))
+                            if final_norm and final_norm in existing_map:
+                                st.warning("Duplicate URL: redirected URL already exists.")
+                                st.stop()
+                            if check_res["status"] != "Verified":
+                                st.warning(
+                                    "URL could not be verified as reachable (saved with Pending status)."
+                                )
 
                         new_source = Source(
                             company_id=selected_company.id,
-                            name=source_name.strip(),
-                            url=source_url.strip(),
+                            name=clean_name,
+                            url=norm_url,
                             category=source_category,
                             reason=source_reason.strip(),
-                            status="pending"
+                            status=initial_status,
+                            last_checked=checked_at,
                         )
 
                         db.add(new_source)
                         db.commit()
 
                         st.success(
-                            "Source added with Pending status. Verify it before approving."
+                            "Source added with Pending status. Verify and approve it below."
                         )
+                        st.rerun()
 
         # SOURCE HEALTH AND MANAGEMENT
         st.divider()
@@ -530,24 +649,53 @@ elif page == "Source Management":
 
         else:
 
+            if st.button("🔄 Re-verify All Saved Sources", key="reverify_all_saved"):
+                with st.spinner("Re-verifying saved sources..."):
+                    for src in all_sources:
+                        res = verify_source(src.url)
+                        src.last_checked = res.get("last_checked") or datetime.utcnow()
+                        if src.status == "approved" and res["status"] != "Verified":
+                            src.status = "unhealthy"
+                        elif src.status == "unhealthy" and res["status"] == "Verified":
+                            src.status = "approved"
+                    db.commit()
+                st.success("All saved sources re-verified.")
+                st.rerun()
+
+            summary_rows = [
+                {
+                    "Source Name": s.name,
+                    "URL": s.url,
+                    "Category": s.category or "-",
+                    "Status": s.status,
+                    "Verification Status": _verification_label(s),
+                    "Last Checked": _format_dt(s.last_checked),
+                }
+                for s in all_sources
+            ]
+            st.dataframe(summary_rows, use_container_width=True, hide_index=True)
+
             for source in all_sources:
 
-                with st.expander(source.name):
+                with st.expander(f"{source.name} [{source.category or 'Other'} — {source.status}]"):
 
                     st.write("**URL:**", source.url)
                     st.write("**Category:**", source.category)
                     st.write("**Reason:**", source.reason)
                     st.write("**Status:**", source.status)
-                    st.write("**Last Checked:**", source.last_checked or "Never checked")
+                    st.write("**Verification Status:**", _verification_label(source))
+                    st.write("**Last Checked:**", _format_dt(source.last_checked))
 
                     if source.status == "approved":
                         st.success("Approved")
+                    elif source.status == "rejected":
+                        st.info("Rejected")
                     elif source.status == "unhealthy":
                         st.error("Unhealthy")
                     else:
                         st.warning("Pending / Not Approved")
 
-                    col1, col2 = st.columns(2)
+                    col1, col2, col3 = st.columns(3)
 
                     with col1:
 
@@ -558,23 +706,38 @@ elif page == "Source Management":
                                 key=f"manual_approve_{source.id}"
                             ):
 
-                                from modules.source_discovery import verify_source
-
                                 result = verify_source(source.url)
+                                source.last_checked = result.get("last_checked") or datetime.utcnow()
 
                                 if result["status"] == "Verified":
 
                                     source.status = "approved"
                                     db.commit()
 
-                                    st.success("Source approved!")
+                                    st.success("Source verified and approved!")
+                                    st.rerun()
 
                                 else:
+                                    source.status = "unhealthy"
+                                    db.commit()
                                     st.error(
-                                        "Source could not be verified. Not approved."
+                                        "Source could not be verified. Marked unhealthy and not approved."
                                     )
 
                     with col2:
+
+                        if source.status != "rejected":
+
+                            if st.button(
+                                "Reject Source",
+                                key=f"manual_reject_{source.id}"
+                            ):
+                                source.status = "rejected"
+                                db.commit()
+                                st.info("Source marked as rejected.")
+                                st.rerun()
+
+                    with col3:
 
                         if st.button(
                             "Remove Source",
