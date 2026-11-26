@@ -20,6 +20,7 @@ class Company(Base):
     sources = relationship("Source", back_populates="company")
     signals = relationship("Signal", back_populates="company")
     reports = relationship("Report", back_populates="company")
+    competitors = relationship("Competitor", back_populates="company")
 
 
 # 2. Source Table
@@ -96,4 +97,22 @@ class InterviewAnswer(Base):
     )
 
     company = relationship("Company")
+
+
+# 6. Competitor Table
+class Competitor(Base):
+    __tablename__ = "competitors"
+
+    id = Column(Integer, primary_key=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=False)
+    name = Column(String(300), nullable=False)
+    website = Column(String(500), nullable=False)
+    industry = Column(String(200))
+    description = Column(Text)
+    evidence_url = Column(String(1000), nullable=False)
+    status = Column(String(50), default="pending")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    company = relationship("Company", back_populates="competitors")
+
 
