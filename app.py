@@ -6,7 +6,7 @@ from database.db import Base, engine, SessionLocal
 from database.models import Company, InterviewAnswer
 from modules.company_research import research_company
 from modules.ai_interview import generate_interview_questions
-from database.models import Company, InterviewAnswer, Source, Signal
+from database.models import Company, InterviewAnswer, Source, Signal, Competitor
 from modules.web_crawler import crawl_website
 from datetime import datetime
 from modules.signal_stack import analyze_signal
@@ -48,6 +48,7 @@ page = st.sidebar.radio(
         "Company Research",
         "Adaptive AI Interview",
         "Source Management",
+        "Competitor Discovery",
         "Web Crawler",
         "Signal Analysis",
         "Monday Morning Brief" 
@@ -748,6 +749,241 @@ elif page == "Source Management":
                             db.commit()
 
                             st.success("Source removed!")
+                            st.rerun()
+
+
+elif page == "Competitor Discovery":
+
+    st.header("🏢 Competitor Discovery")
+    st.write("Discover, review, approve, and manage verified company-specific competitors.")
+
+    companies = db.query(Company).all()
+
+    if not companies:
+        st.warning("Please register or research a company first.")
+
+    else:
+        company_options = {
+            f"{company.name} ({company.website})": company
+            for company in companies
+        }
+
+        selected_name = st.selectbox(
+            "Select Company",
+            list(company_options.keys()),
+            key="competitor_company_select",
+        )
+
+        selected_company = company_options[selected_name]
+
+        from modules.competitor_discovery import (
+            discover_competitors,
+            normalize_competitor_website,
+            root_domain,
+        )
+
+        def _existing_competitor_keys(company_id):
+            rows = db.query(Competitor).filter_by(company_id=company_id).all()
+            domains = {root_domain(r.website) for r in rows if r.website}
+            names = {r.name.strip().lower() for r in rows if r.name}
+            return domains, names
+
+        st.write(
+            f"**Company:** {selected_company.name} | "
+            f"**Industry:** {selected_company.industry or 'Not identified'} | "
+            f"**Website:** {selected_company.website}"
+        )
+
+        st.subheader("1. Discover Competitors")
+
+        if st.button("🔍 Discover Competitors", key="discover_competitors_btn"):
+            answers = db.query(InterviewAnswer).filter_by(
+                company_id=selected_company.id
+            ).all()
+            interview_ctx = " ".join(
+                f"{a.question} {a.answer}" for a in answers
+            )
+
+            with st.spinner(
+                f"Researching verified competitors for {selected_company.name}..."
+            ):
+                discovered = discover_competitors(
+                    company_name=selected_company.name,
+                    website=selected_company.website,
+                    industry=selected_company.industry or "",
+                    description=selected_company.description or "",
+                    interview_context=interview_ctx,
+                )
+
+            st.session_state["discovered_competitors"] = discovered
+            st.session_state["competitor_company_id"] = selected_company.id
+            st.session_state["dismissed_competitors"] = set()
+
+        if (
+            "discovered_competitors" in st.session_state
+            and st.session_state.get("competitor_company_id") == selected_company.id
+        ):
+            discovered_list = st.session_state["discovered_competitors"]
+            dismissed = st.session_state.get("dismissed_competitors", set())
+            existing_domains, existing_names = _existing_competitor_keys(
+                selected_company.id
+            )
+
+            visible_competitors = [
+                c for c in discovered_list
+                if root_domain(c["website"]) not in dismissed
+            ]
+
+            if not visible_competitors:
+                st.info("No unreviewed competitors remaining in this discovery batch.")
+            else:
+                st.info(
+                    f"Discovered **{len(visible_competitors)}** verified competitors "
+                    f"for **{selected_company.name}**."
+                )
+
+                if st.button("✅ Approve All New Competitors", key="approve_all_competitors"):
+                    added_count = 0
+                    skipped_count = 0
+                    existing_domains, existing_names = _existing_competitor_keys(
+                        selected_company.id
+                    )
+
+                    for comp in visible_competitors:
+                        comp_dom = root_domain(comp["website"])
+                        comp_name_key = comp["name"].strip().lower()
+                        if comp_dom in existing_domains or comp_name_key in existing_names:
+                            skipped_count += 1
+                            continue
+
+                        record = Competitor(
+                            company_id=selected_company.id,
+                            name=comp["name"].strip(),
+                            website=normalize_competitor_website(comp["website"]),
+                            industry=comp.get("industry") or selected_company.industry,
+                            description=comp.get("description") or "",
+                            evidence_url=comp["evidence_url"],
+                            status="approved",
+                        )
+                        db.add(record)
+                        existing_domains.add(comp_dom)
+                        existing_names.add(comp_name_key)
+                        added_count += 1
+
+                    db.commit()
+                    st.success(
+                        f"Approved and saved {added_count} competitors "
+                        f"({skipped_count} duplicates skipped)."
+                    )
+                    st.rerun()
+
+                for idx, comp in enumerate(discovered_list):
+                    comp_dom = root_domain(comp["website"])
+                    if comp_dom in dismissed:
+                        continue
+
+                    comp_name_key = comp["name"].strip().lower()
+                    is_duplicate = (
+                        comp_dom in existing_domains
+                        or comp_name_key in existing_names
+                    )
+
+                    st.divider()
+                    st.subheader(comp["name"])
+                    st.write("**Website:**", comp["website"])
+                    st.write("**Industry:**", comp.get("industry") or "Not identified")
+                    st.write("**Description:**", comp.get("description") or "No description available.")
+                    st.markdown(f"**Evidence URL:** [{comp['evidence_url']}]({comp['evidence_url']})")
+
+                    if is_duplicate:
+                        st.caption("Already saved for this company.")
+
+                    col1, col2 = st.columns(2)
+
+                    with col1:
+                        if st.button("Approve Competitor", key=f"approve_comp_{idx}"):
+                            existing_domains, existing_names = _existing_competitor_keys(
+                                selected_company.id
+                            )
+                            if comp_dom in existing_domains or comp_name_key in existing_names:
+                                st.warning("Duplicate competitor: already stored in database.")
+                            else:
+                                record = Competitor(
+                                    company_id=selected_company.id,
+                                    name=comp["name"].strip(),
+                                    website=normalize_competitor_website(comp["website"]),
+                                    industry=comp.get("industry") or selected_company.industry,
+                                    description=comp.get("description") or "",
+                                    evidence_url=comp["evidence_url"],
+                                    status="approved",
+                                )
+                                db.add(record)
+                                db.commit()
+                                st.success(f"{comp['name']} approved and saved!")
+                                st.rerun()
+
+                    with col2:
+                        if st.button("Remove / Dismiss", key=f"dismiss_comp_{idx}"):
+                            updated_dismissed = set(
+                                st.session_state.get("dismissed_competitors", set())
+                            )
+                            updated_dismissed.add(comp_dom)
+                            st.session_state["dismissed_competitors"] = updated_dismissed
+                            st.info("Competitor dismissed.")
+                            st.rerun()
+
+        st.divider()
+        st.subheader("2. Saved Competitors")
+
+        saved_competitors = db.query(Competitor).filter_by(
+            company_id=selected_company.id
+        ).all()
+
+        if not saved_competitors:
+            st.info("No competitors saved for this company yet.")
+        else:
+            comp_rows = [
+                {
+                    "Competitor Name": c.name,
+                    "Website": c.website,
+                    "Industry": c.industry or "-",
+                    "Description": (c.description or "")[:140],
+                    "Evidence URL": c.evidence_url,
+                    "Status": c.status,
+                }
+                for c in saved_competitors
+            ]
+            st.dataframe(comp_rows, use_container_width=True, hide_index=True)
+
+            for comp in saved_competitors:
+                with st.expander(f"{comp.name} ({comp.status})"):
+                    st.write("**Website:**", comp.website)
+                    st.write("**Industry:**", comp.industry or "Not identified")
+                    st.write("**Description:**", comp.description or "No description available.")
+                    st.markdown(f"**Evidence URL:** [{comp.evidence_url}]({comp.evidence_url})")
+                    st.write("**Status:**", comp.status)
+
+                    col1, col2 = st.columns(2)
+
+                    with col1:
+                        if comp.status != "approved":
+                            if st.button("Approve", key=f"saved_approve_comp_{comp.id}"):
+                                comp.status = "approved"
+                                db.commit()
+                                st.success("Competitor approved!")
+                                st.rerun()
+                        else:
+                            if st.button("Mark Pending", key=f"saved_pending_comp_{comp.id}"):
+                                comp.status = "pending"
+                                db.commit()
+                                st.info("Competitor marked pending.")
+                                st.rerun()
+
+                    with col2:
+                        if st.button("Remove Competitor", key=f"remove_comp_{comp.id}"):
+                            db.delete(comp)
+                            db.commit()
+                            st.success("Competitor removed!")
                             st.rerun()
 
 

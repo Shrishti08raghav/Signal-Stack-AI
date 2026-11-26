@@ -45,6 +45,8 @@ EXCLUDED_DOMAINS = {
     "timeshighereducation.com", "insidehighered.com", "pcmag.com",
     "worldometers.info", "webindia123.com", "futurumgroup.com",
     "inventiva.co.in", "bestmediainfo.com", "livemint.com",
+    "cbinsights.com", "highereducationdigest.com", "workabroad.ph",
+    "jobhiringabroad.com", "outlookbusiness.com", "thelondon.finance",
 }
 
 GENERIC_NON_COMPANY_WORDS = {
@@ -206,13 +208,19 @@ def _extract_company_profile(
         market = "UK"
 
     keywords = set()
+    generic_kw = {
+        "india", "global", "international", "online", "digital", "platform",
+        "software", "cloud", "technology", "service", "services", "management",
+        "education", "learning", "business", "market",
+    }
     for ph in phrases[:6]:
         for word in ph.split():
-            if len(word) > 3 and word not in STOPWORDS:
+            if len(word) > 3 and word not in STOPWORDS and word not in generic_kw:
                 keywords.add(word)
-    if industry and industry.lower() != "not identified":
-        for word in re.findall(r"[a-z]{4,}", industry.lower()):
-            keywords.add(word)
+    if "study abroad" in phrases or "overseas education" in phrases or "global education" in phrases:
+        keywords.update(["abroad", "overseas", "visa", "admissions", "university", "scholarship", "consultants"])
+    if any(p in phrases for p in ("customer support", "customer service", "crm software", "it service management", "helpdesk")):
+        keywords.update(["support", "customer", "helpdesk", "ticketing", "crm", "omnichannel", "agent"])
 
     return {
         "phrases": phrases[:6],
@@ -234,13 +242,21 @@ def _build_research_queries(company_name: str, industry: str, profile: dict) -> 
         if market:
             queries.append(f'"{ph}" startups {market}')
             queries.append(f'"{ph}" platform {market}')
+            queries.append(f'"{ph}" consultants OR companies {market}')
         else:
             queries.append(f'"{ph}" startups')
             queries.append(f'"{ph}" platforms')
 
+    # Add closely related industry phrasing dynamically when applicable
+    if "study abroad" in phrases or "global education" in phrases:
+        queries.append(f'"overseas education" startups {market}'.strip())
+        queries.append(f'"overseas education" consultants {market}'.strip())
+        queries.append(f'"study abroad" consultants {market}'.strip())
+
     if phrases:
         top_ph = phrases[0]
         queries.append(f'top "{top_ph}" companies {market}'.strip())
+        queries.append(f'best "{top_ph}" {market}'.strip())
     elif industry and industry.lower() != "not identified":
         queries.append(f'top "{industry}" companies {market}'.strip())
 
@@ -251,7 +267,7 @@ def _build_research_queries(company_name: str, industry: str, profile: dict) -> 
         if q not in seen:
             seen.add(q)
             deduped.append(q)
-    return deduped[:8]
+    return deduped[:12]
 
 
 def _fetch_free_rss_articles(queries: list[str], market: str) -> list[dict]:
@@ -318,7 +334,7 @@ def _fetch_free_rss_articles(queries: list[str], market: str) -> list[dict]:
 
 def _fetch_wikipedia_candidates(company_name: str, industry: str, profile: dict) -> list[tuple[str, str, str]]:
     """Use free Wikipedia API to discover real industry peers and their official websites."""
-    search_terms = [company_name]
+    search_terms = [f'"{company_name}"']
     if profile["phrases"]:
         search_terms.append(f"{profile['phrases'][0]} {profile['market']}".strip())
     if industry and industry.lower() != "not identified":
@@ -326,6 +342,7 @@ def _fetch_wikipedia_candidates(company_name: str, industry: str, profile: dict)
 
     found: list[tuple[str, str, str]] = []
     seen_titles: set[str] = set()
+    company_tokens = [t.lower() for t in re.findall(r"[a-zA-Z]{4,}", company_name)]
 
     for term in search_terms[:3]:
         try:
@@ -335,7 +352,7 @@ def _fetch_wikipedia_candidates(company_name: str, industry: str, profile: dict)
                     "action": "query",
                     "list": "search",
                     "srsearch": term,
-                    "srlimit": 5,
+                    "srlimit": 4,
                     "format": "json",
                 },
                 headers=WIKI_HEADERS,
@@ -347,17 +364,26 @@ def _fetch_wikipedia_candidates(company_name: str, industry: str, profile: dict)
                 title = item.get("title", "")
                 if not title or title in seen_titles:
                     continue
+                # Skip unrelated Wikipedia articles when searching by company name
+                if term.startswith('"') and not any(tok in title.lower() for tok in company_tokens):
+                    continue
+                # Only mine internal Wikipedia links if the page is about the company or a company list
+                is_company_or_list = (
+                    term.startswith('"')
+                    or any(w in title.lower() for w in ("list of", "companies", "software", "platforms"))
+                )
+                if not is_company_or_list:
+                    continue
                 seen_titles.add(title)
                 wiki_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
-                # Fetch page links / external links from Wikipedia
                 page_resp = requests.get(
                     "https://en.wikipedia.org/w/api.php",
                     params={
                         "action": "query",
                         "titles": title,
                         "prop": "extlinks|links",
-                        "ellimit": 15,
-                        "pllimit": 30,
+                        "ellimit": 10,
+                        "pllimit": 20,
                         "format": "json",
                     },
                     headers=WIKI_HEADERS,
@@ -392,16 +418,23 @@ def _extract_candidates_from_articles(
     candidates: dict[str, tuple[str, str]] = {}
 
     patterns = [
-        r"\b(?:startup|platform|firm|company|consultancy|portal|app|provider|edtech|fintech|saas)\s+([A-Z][A-Za-z0-9&.\-]+(?:\s+[A-Z][A-Za-z0-9&.\-]+){0,3})",
-        r"\b([A-Z][A-Za-z0-9.\-]{2,}(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2}|upGrad|iSchoolConnect)\s+(?:launches|raises|acquires|expands|offers|organises|partners|aims|earns|plans|announces|helps|connects|unveils)\b",
-        r"\b(?:acquires|acquired|backed|competitors like|alternatives to|such as|including)\s+([A-Z][A-Za-z0-9.\-]+(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2})",
+        r"\b(?i:startup|platform|firm|company|consultancy|portal|app|provider|edtech|fintech|saas)\s+([A-Z][A-Za-z0-9&.\-]+(?:\s+[A-Z][A-Za-z0-9&.\-]+){0,3})",
+        r"\b([A-Z][A-Za-z0-9.\-]{2,}(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2}|upGrad|iSchoolConnect)\s+(?:launches|raises|acquires|expands|offers|organises|partners|aims|earns|plans|announces|helps|connects|unveils|cracked|built|grew)\b",
+        r"\b(?i:how|why)\s+([A-Z][A-Za-z0-9.\-]{2,}(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2})\s+(?=[A-Z][a-z]+)",
+        r"\b([A-Z][A-Za-z0-9.\-]{2,}(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2})(?:'s|’s)\s+(?:FY|Series|CEO|founder|global|study|revenue|growth|valuation|platform|app|push|overseas)\b",
+        r"\b(?i:acquires|acquired|backed|competitors like|alternatives to|such as|including|like)\s+([A-Z][A-Za-z0-9.\-]+(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2})",
         r"^([A-Z][A-Za-z0-9.\-]+(?:\s+[A-Z][A-Za-z0-9.\-]+){0,2})\s*[-–:,]\s+(?:A\s+Platform|Leading|Study|Overseas|Global|Top)",
+        r"\b([A-Z][A-Za-z0-9.\-]{2,}(?:\s+[A-Z][A-Za-z0-9.\-]+){0,1}\s+(?:Edu|Education|Scholar|Abroad|Global|Consultancy|Consultants|Overseas))\b",
     ]
+
+    ui_noise = {"search news", "more news", "my portfolio", "my watchlist", "key points", "whatsapp", "read more"}
 
     def _add_candidate(raw_name: str, ev_url: str, hint_url: str = "") -> None:
         clean = raw_name.strip(" .,:;-'\"()[]")
         words = clean.split()
-        if not clean or clean.lower() == target_lower:
+        if not clean or clean.lower() == target_lower or clean.lower() in ui_noise:
+            return
+        if clean.isupper() and len(words) > 1:
             return
         if target_lower in clean.lower() or len(clean) < 3 or len(words) > 4:
             return
@@ -487,6 +520,71 @@ def _resolve_and_verify_candidate(
         except (requests.RequestException, ValueError):
             pass
 
+        # Fallback to Wikidata official website (P856) or Wikipedia external links
+        if not urls_to_try:
+            try:
+                wd = requests.get(
+                    "https://www.wikidata.org/w/api.php",
+                    params={
+                        "action": "wbsearchentities",
+                        "search": cand_name,
+                        "language": "en",
+                        "limit": 2,
+                        "format": "json",
+                    },
+                    headers=WIKI_HEADERS,
+                    timeout=5,
+                )
+                if wd.status_code == 200:
+                    qids = [x.get("id") for x in wd.json().get("search", []) if x.get("id")]
+                    if qids:
+                        ent = requests.get(
+                            "https://www.wikidata.org/w/api.php",
+                            params={
+                                "action": "wbgetentities",
+                                "ids": "|".join(qids),
+                                "props": "claims",
+                                "format": "json",
+                            },
+                            headers=WIKI_HEADERS,
+                            timeout=5,
+                        )
+                        if ent.status_code == 200:
+                            for qid, edata in ent.json().get("entities", {}).items():
+                                for claim in edata.get("claims", {}).get("P856", []):
+                                    val = claim.get("mainsnak", {}).get("datavalue", {}).get("value", "")
+                                    if isinstance(val, str) and val.startswith("http") and not _is_excluded_domain(val, target_domain):
+                                        urls_to_try.append((cand_name, normalize_competitor_website(val)))
+            except (requests.RequestException, ValueError):
+                pass
+
+        if not urls_to_try:
+            try:
+                wp = requests.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "titles": cand_name,
+                        "prop": "extlinks",
+                        "ellimit": 5,
+                        "redirects": 1,
+                        "format": "json",
+                    },
+                    headers=WIKI_HEADERS,
+                    timeout=5,
+                )
+                if wp.status_code == 200:
+                    for pdata in wp.json().get("query", {}).get("pages", {}).values():
+                        if "missing" in pdata:
+                            continue
+                        for ext in pdata.get("extlinks", []):
+                            ext_url = ext.get("*", "") if isinstance(ext, dict) else ""
+                            if ext_url.startswith("http") and not _is_excluded_domain(ext_url, target_domain):
+                                urls_to_try.append((cand_name, normalize_competitor_website(ext_url)))
+                                break
+            except (requests.RequestException, ValueError):
+                pass
+
     phrases = profile["phrases"]
     keywords = profile["keywords"]
 
@@ -516,23 +614,28 @@ def _resolve_and_verify_candidate(
                         desc = pt[:320]
                         break
 
-            visible_sample = soup.get_text(" ", strip=True)[:6000].lower()
-            meta_sample = f"{title} {desc}".lower()
+            visible_sample = re.sub(r"[-_/]+", " ", soup.get_text(" ", strip=True)[:6000].lower())
+            meta_sample = re.sub(r"[-_/]+", " ", f"{title} {desc}".lower())
             full_sample = f"{meta_sample} {visible_sample}"
 
             phrase_hits = sum(1 for ph in phrases if ph in full_sample)
             meta_phrase_hits = sum(1 for ph in phrases if ph in meta_sample)
-            kw_hits = sum(1 for kw in keywords if kw in meta_sample)
+            kw_hits = sum(1 for kw in keywords if kw in full_sample)
+            meta_kw_hits = sum(1 for kw in keywords if kw in meta_sample)
 
-            # Require real industry/service phrase alignment on the live website
-            if phrase_hits == 0:
+    # Require strong domain alignment on the live website (and prefer real business entities over news/schools)
+            if phrase_hits == 0 and kw_hits < 3 and meta_kw_hits < 2:
                 continue
 
-            # Reject pure news/media publications
-            if any(
-                marker in title.lower() or marker in meta_sample
-                for marker in ("breaking news", "latest news", "newspaper", "news, opinion", "latest education news")
-            ):
+            # Reject pure news/media publications, job boards, and unrelated directories
+            bad_markers = (
+                "breaking news", "latest news", "newspaper", "news, opinion",
+                "latest education news", "high school tutors", "daily news",
+                "protests", "anti-government", "fellowship program for",
+                "overseas jobs", "job openings", "recruitment agencies",
+                "private company ratings", "independent higher education",
+            )
+            if any(marker in title.lower() or marker in meta_sample for marker in bad_markers):
                 continue
 
             canonical_website = normalize_competitor_website(resp.url)
@@ -545,7 +648,7 @@ def _resolve_and_verify_candidate(
                 "industry": target_industry or "Not identified",
                 "description": (desc[:400] or title[:250]).strip(),
                 "evidence_url": evidence_url,
-                "score": (meta_phrase_hits * 5) + (phrase_hits * 3) + kw_hits,
+                "score": (meta_phrase_hits * 5) + (phrase_hits * 3) + (meta_kw_hits * 2) + kw_hits,
             }
         except requests.RequestException:
             continue
@@ -583,7 +686,7 @@ def discover_competitors(
                 candidate_map[wiki_title] = (wiki_url, normalize_competitor_website(ext_url) if ext_url else "")
 
     verified: list[dict] = []
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    with ThreadPoolExecutor(max_workers=12) as executor:
         futures = [
             executor.submit(
                 _resolve_and_verify_candidate,
@@ -594,7 +697,7 @@ def discover_competitors(
                 industry,
                 profile,
             )
-            for cname, (ev_url, hint_url) in list(candidate_map.items())[:50]
+            for cname, (ev_url, hint_url) in list(candidate_map.items())[:90]
         ]
         for fut in as_completed(futures):
             res = fut.result()
