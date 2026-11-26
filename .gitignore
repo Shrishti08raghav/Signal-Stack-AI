@@ -1,12 +1,9 @@
-
 venv/
 __pycache__/
 *.pyc
 .env
-.streamlit/secrets.toml
-.pytest_cache/
-.ipynb_checkpoints/
-
 *.db
 *.sqlite
 *.sqlite3
+.pytest_cache/
+.ipynb_checkpoints/
